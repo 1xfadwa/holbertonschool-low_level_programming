@@ -49,13 +49,15 @@ Measured as CFA − `$sp` at each breakpoint (gdb run, ASLR disabled, so the abs
 
 | Function | Frame size | Locals (offset from the frame's CFA) |
 |---|---|---|
-| `walk_stack` | **48 bytes (0x30)** | `marker` at CFA−0x1c (plus spilled params `depth`, `max_depth`) |
-| `dump_frame` | **80 bytes (0x50)** | `local_int` CFA−0x3c, `p_local` CFA−0x38 (8 bytes), `local_buf[16]` CFA−0x30 … CFA−0x21 |
+| `walk_stack` | **48 bytes (0x30)** = return address (8) + saved `rbp` (8) + 0x20 of locals | `marker` at CFA−0x1c, stack canary at CFA−0x18, spilled params `depth`, `max_depth` |
+| `dump_frame` | **80 bytes (0x50)** = return address (8) + saved `rbp` (8) + 0x40 of locals | `local_int` CFA−0x3c, `p_local` CFA−0x38 (8 bytes), `local_buf[16]` CFA−0x30 … CFA−0x21, canary, spilled params `label`, `depth` |
+
+Both functions get a stack canary because `-fstack-protector-strong` (Ubuntu's default) adds one to any function that has a local array **or a local whose address is taken** (`&marker`, `&local_int`).
 
 Consequences you can see directly in the real output:
 
 - `&marker` drops by exactly **0x30 = 48** per recursion level (`…204 → …1d4 → …1a4 → …174`). One `walk_stack` frame is pushed per level, and the stack grows toward lower addresses.
-- `local_buf` sits **above** `local_int` (`…1c0` > `…1b4`). Compilers with a stack protector place character arrays closest to the canary. The layout is the compiler's choice, not something the C language specifies.
+- `local_buf` sits **above** `local_int` (`…1c0` > `…1b4`). The stack protector places character arrays closest to the canary, so an overflow of the array hits the canary before anything else. The layout is the compiler's choice, not something the C language specifies.
 
 ### 1.3 Key execution points
 
@@ -84,7 +86,7 @@ Lifetime of `marker#0` begins now and lasts until `walk_stack#0` returns (P9). T
 
 **P4 — `dump_frame` returns (line 17).** The 80-byte frame is popped. `local_int`, `p_local` and `local_buf` **all end their lifetime at the same instant**. `p_local` does not become a dangling pointer, because it no longer exists at all. The bytes stay in memory, but they belong to no object.
 
-**P5 — `walk_stack(1, 3)` entered (line 26).** Its frame is placed at the **same addresses dump_frame("enter",0) just used**. gdb shows `walk_stack#1`'s CFA equals `dump_frame(0)`'s CFA. `marker#1` (…1d4) lies inside the 80 bytes the dead `dump_frame` frame occupied (…1a0–…1ef).
+**P5 — `walk_stack(1, 3)` entered (line 26).** Its frame **starts at the same CFA** as the dead `dump_frame("enter",0)` frame, as gdb shows, so its 48 bytes reuse the upper 48 of those 80 bytes. `marker#1` (…1d4) lies inside the 80 bytes the dead `dump_frame` frame occupied (…1a0–…1ef).
 ```
 [S] main
 [S] walk_stack#0   marker=0    (…204)   ← still alive, suspended at line 26
@@ -127,7 +129,7 @@ No heap memory is owned by user code, so there is nothing to free and no leak.
 
 ### 2.1 Build result (important)
 
-With gcc 13, **`make` fails** for this file:
+With gcc 13, **`make` fails** for this file. Output below is trimmed and reordered by line; gcc prints 45, 44, 42, 40, and every line carries the `[-Werror=use-after-free]` tag:
 
 ```
 aliasing_example.c:40: error: pointer 'b' used after 'free' [-Werror=use-after-free]
@@ -167,7 +169,7 @@ Let **H** = `0x555819a712b0`, the start of the heap block.
      H+0   H+4   H+8   H+12  H+16
     [  0 ][ 11 ][ 22 ][ 33 ][ 44 ]
 ```
-`malloc((size_t)5 * 4)` requests 20 bytes. glibc rounds this up to a 32-byte chunk (16 bytes of metadata/alignment around 24 usable bytes), but **only 20 bytes belong to the program**.
+`malloc((size_t)5 * 4)` requests 20 bytes. glibc serves it from a 32-byte chunk: an 8-byte size header plus 24 usable bytes. **Only the 20 requested bytes belong to the program.**
 
 **P3 — `make_numbers` returns (line 19 → 30).** Its frame dies, so the locals `i`, `n` (the copy) and `arr` end their lifetime. **The heap block does not die.** Its lifetime is independent of any stack frame. Ownership moves through the return value: `a = H`. `a` is now the **owner** of block#1, because it holds the value that must eventually go to `free`.
 
@@ -191,7 +193,7 @@ Let **H** = `0x555819a712b0`, the start of the heap block.
 
 **P6 — line 40, printing `b`.** No dereference happens, so Valgrind is silent here. Still, the C standard says a pointer's value becomes **indeterminate** once the object it points to is freed, which is why GCC flags this line too. In practice, on this platform it just prints the address.
 
-**P7 — line 42, `b[2]`: use-after-free read.** It reads 4 bytes at H+8. In the normal run this printed **−1196148362, not 22**, because H+8 now holds the low half of glibc's tcache key. This is undefined behavior: the result depends on the allocator's internal state, not on the program.
+**P7 — line 42, `b[2]`: use-after-free read.** It reads 4 bytes at H+8. In the normal run this printed **−1196148362, not 22**, because H+8 now holds the low half of glibc's tcache key. That key is picked at random once per process (glibc ≥ 2.34), so the printed value **changes on every run**. A separate run printed −555742307. This is undefined behavior: the result depends on the allocator's internal state, not on the program.
 
 **P8 — line 44, `b[3] = 1234`: use-after-free write.** It writes 4 bytes into H+12, which is the high half of the allocator's key. This corrupts allocator metadata. Nothing crashes, because the chunk is never reused before exit, but in a larger program this kind of write can corrupt later allocations.
 
@@ -238,6 +240,8 @@ After line 52:
 ```
 Inside `person_new`, the local `p` dies at return. Ownership of both blocks passes to `alice` (or `bob`) through the return value. The **only** pointer to each name block is stored **inside** its Person block, on the heap, not on the stack.
 
+**Who must free what.** `main` owns each Person through `alice`/`bob`, and each Person owns its `name` block. The function that destroys a Person must therefore free `name` first and the struct second. `person_free_partial` breaks this rule: it frees only the struct, so Alice's name leaks.
+
 - Lines 66–67 free Bob in the correct order: the inner block first, then the struct. Freeing the struct first would make `bob->name` unreadable.
 - Line 69, `person_free_partial(alice)`, frees only Person#A. The only pointer to `"Alice\0"` lived inside Person#A, so once that block is freed, no live memory anywhere refers to the 6-byte name block. Valgrind confirms it: **"6 bytes in 1 blocks are definitely lost"**, allocated at line 21 and called from line 51.
 - Why "definitely" and not "indirectly" lost: "indirectly lost" means the only pointer to a block lives inside **another leaked** block. Here the parent block was **freed**, not leaked, so no unfreed block points to the name at all.
@@ -246,7 +250,7 @@ Inside `person_new`, the local `p` dies at return. Ownership of both blocks pass
 
 ## 4. AI review — what the AI got wrong, and how I corrected it
 
-**AI usage.** I gave a separate AI assistant both source files and the build flags, with this prompt: *"Generate a step-by-step memory map for each of these two C programs. For each key execution point, show stack frames and local variables, heap blocks, every pointer's value and what it aliases, and when each object's lifetime begins and ends. Also predict exactly what each program prints."* The AI did not run anything. I treated every claim as a hypothesis and checked it against the code, the real output, gdb and Valgrind.
+**AI usage** (exact prompts and raw output: `ai_usage_log.md`). I gave a separate AI assistant both source files and the build flags, with this prompt: *"Generate a step-by-step memory map for each of these two C programs. For each key execution point, show stack frames and local variables, heap blocks, every pointer's value and what it aliases, and when each object's lifetime begins and ends. Also predict exactly what each program prints."* The AI did not run anything. I treated every claim as a hypothesis and checked it against the code, the real output, gdb and Valgrind.
 
 Much of the AI output was right and I kept it after verifying it: about 48 bytes per recursion level, `local_buf` placed above `local_int`, tcache overwriting the first 16 bytes of the freed block, and `b[2]` printing garbage natively but 22 under Valgrind. The errors were the following.
 
