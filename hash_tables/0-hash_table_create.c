@@ -1,21 +1,30 @@
-#include <stdio.h>
-#include "lists.h"
+#include <stdlib.h>
+#include "hash_tables.h"
 
 /**
- * print_dlistint - prints all elements of a dlistint_t list
- * @h: pointer to the first node
+ * hash_table_create - creates a hash table
+ * @size: size of the array
  *
- * Return: the number of nodes
+ * Return: pointer to the new table, or NULL on failure
  */
-size_t print_dlistint(const dlistint_t *h)
+hash_table_t *hash_table_create(unsigned long int size)
 {
-	size_t count = 0;
+	hash_table_t *ht;
+	unsigned long int i;
 
-	while (h != NULL)
+	if (size == 0)
+		return (NULL);
+	ht = malloc(sizeof(hash_table_t));
+	if (ht == NULL)
+		return (NULL);
+	ht->array = malloc(sizeof(hash_node_t *) * size);
+	if (ht->array == NULL)
 	{
-		printf("%d\n", h->n);
-		h = h->next;
-		count++;
+		free(ht);
+		return (NULL);
 	}
-	return (count);
+	for (i = 0; i < size; i++)
+		ht->array[i] = NULL;
+	ht->size = size;
+	return (ht);
 }
