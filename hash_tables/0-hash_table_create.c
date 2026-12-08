@@ -1,26 +1,21 @@
-#include <stdlib.h>
-#include "hash_tables.h"
-/**
- * hash_table_create - creates a hash table
- * @size: size of the array
- *
- * Return: pointer to the new hash table, or NULL on failure
- */
-hash_table_t *hash_table_create(unsigned long int size)
+#ifndef HASH_TABLES_H
+#define HASH_TABLES_H
+
+#include <stddef.h>
+
+typedef struct hash_node_s
 {
-	hash_table_t *ht;
+	char *key;
+	char *value;
+	struct hash_node_s *next;
+} hash_node_t;
 
-	ht = malloc(sizeof(hash_table_t));
-	if (ht == NULL)
-		return (NULL);
+typedef struct hash_table_s
+{
+	unsigned long int size;
+	hash_node_t **array;
+} hash_table_t;
 
-	ht->size = size;
-	ht->array = calloc(size, sizeof(hash_node_t *));
-	if (ht->array == NULL)
-	{
-		free(ht);
-		return (NULL);
-	}
+hash_table_t *hash_table_create(unsigned long int size);
 
-	return (ht);
-}
+#endif
